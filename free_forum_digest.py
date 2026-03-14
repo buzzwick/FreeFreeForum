@@ -28,6 +28,7 @@ import textwrap
 import requests
 from bs4 import BeautifulSoup
 import xml.etree.ElementTree as ET
+from send_email import send_email
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -38,10 +39,11 @@ DATA_DIR = BASE_DIR / "data"
 STATE_PATH = DATA_DIR / "free_forum_state.json"
 
 WEBSITE_URL = "https://www.freefreeforum.org"
+EMAIL_RECIPIENT = "davidbaldwin1@verizon.net"
 
 YOUTUBE_CHANNEL_HANDLE = "@FreeFreeForum"
 # If you know the channel ID, set it here (e.g. "UC1234abcd...") to enable RSS.
-YOUTUBE_CHANNEL_ID = ""  # TODO: fill in to enable YouTube RSS scraping
+YOUTUBE_CHANNEL_ID = "UCimEsFacMz1lz6m6_MFgnmg"  
 
 # If you later add Instagram/TikTok/etc., just expand this list and add
 # dedicated fetch_... functions.
@@ -304,52 +306,119 @@ def format_item_line(item: DigestItem) -> str:
     return textwrap.fill(text, width=78, subsequent_indent="  ")
 
 
-def generate_email(digest: Digest, last_run: datetime | None, now: datetime) -> str:
-    """Generate the full email body."""
+def generate_email(
+    digest: Digest, last_run: datetime | None, now: datetime
+) -> tuple[str, str, str]:
+    """Generate the email subject, text body, and HTML body."""
     date_str = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
     subject = f"Free Free Forum – Digest ({date_str})"
 
     if last_run is None:
-        intro = (
+        intro_text = (
             "Hi,\n\n"
             "This is your Free Free Forum digest. This edition treats all "
-            "currently visible items as 'new' because there is no prior state.\n\n"
+            "currently visible items as 'new' because there is no prior state.\n"
         )
     else:
         since_str = last_run.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        intro = (
+        intro_text = (
             "Hi,\n\n"
             f"Here’s what’s new from Free Free Forum since the last update "
-            f"({since_str}):\n\n"
+            f"({since_str}):\n"
         )
 
-    sections: List[str] = []
+    text_sections: list[str] = []
+    html_sections: list[str] = []
 
+    # Website section
     if digest.website_items:
-        lines = ["New posts / announcements / events / publications"]
-        lines.extend(format_item_line(item) for item in digest.website_items)
-        sections.append("\n".join(lines))
+        text_lines = ["New posts / announcements / events / publications:"]
+        text_lines.extend(format_item_line(item) for item in digest.website_items)
+        text_sections.append("\n".join(text_lines))
 
+        html_lines = [
+            "<h2>New posts / announcements / events / publications</h2>",
+            "<ul>",
+        ]
+        for item in digest.website_items:
+            title = item.title.strip()
+            summary = item.summary.strip()
+            url = item.url.strip()
+            if summary:
+                html_lines.append(
+                    f"<li><a href=\"{url}\">{title}</a> – {summary}</li>"
+                )
+            else:
+                html_lines.append(f"<li><a href=\"{url}\">{title}</a></li>")
+        html_lines.append("</ul>")
+        html_sections.append("\n".join(html_lines))
+
+    # YouTube section
     if digest.youtube_items:
-        lines = ["New videos / talks / interviews"]
-        lines.extend(format_item_line(item) for item in digest.youtube_items)
-        sections.append("\n".join(lines))
+        text_lines = ["New videos / talks / interviews:"]
+        text_lines.extend(format_item_line(item) for item in digest.youtube_items)
+        text_sections.append("\n".join(text_lines))
 
+        html_lines = [
+            "<h2>New videos / talks / interviews</h2>",
+            "<ul>",
+        ]
+        for item in digest.youtube_items:
+            title = item.title.strip()
+            summary = item.summary.strip()
+            url = item.url.strip()
+            if summary:
+                html_lines.append(
+                    f"<li><a href=\"{url}\">{title}</a> – {summary}</li>"
+                )
+            else:
+                html_lines.append(f"<li><a href=\"{url}\">{title}</a></li>")
+        html_lines.append("</ul>")
+        html_sections.append("\n".join(html_lines))
+
+    # Mentions elsewhere
     if digest.mentions:
-        lines = ["Mentions elsewhere"]
-        lines.extend(format_item_line(item) for item in digest.mentions)
-        sections.append("\n".join(lines))
+        text_lines = ["Mentions elsewhere:"]
+        text_lines.extend(format_item_line(item) for item in digest.mentions)
+        text_sections.append("\n".join(text_lines))
 
-    if not sections:
-        sections.append("No new items found since the last update.")
+        html_lines = [
+            "<h2>Mentions elsewhere</h2>",
+            "<ul>",
+        ]
+        for item in digest.mentions:
+            title = item.title.strip()
+            summary = item.summary.strip()
+            url = item.url.strip()
+            if summary:
+                html_lines.append(
+                    f"<li><a href=\"{url}\">{title}</a> – {summary}</li>"
+                )
+            else:
+                html_lines.append(f"<li><a href=\"{url}\">{title}</a></li>")
+        html_lines.append("</ul>")
+        html_sections.append("\n".join(html_lines))
 
-    body = (
-        f"Subject: {subject}\n\n"
-        + intro
-        + "\n\n\n".join(sections)
+    if not text_sections:
+        text_sections.append("No new items found since the last update.")
+        html_sections.append("<p>No new items found since the last update.</p>")
+
+    text_body = (
+        intro_text
+        + "\n\n"
+        + "\n\n\n".join(text_sections)
         + "\n\nBest,\nFree Free Forum Digest\n"
     )
-    return body
+
+    html_body = (
+        "<html><body>"
+        f"<p>{intro_text.replace(chr(10), '<br>')}</p>"
+        + "".join(html_sections)
+        + "<p>Best,<br>Free Free Forum Digest</p>"
+        "</body></html>"
+    )
+
+    return subject, text_body, html_body
 
 
 # ---------------------------------------------------------------------------
@@ -392,9 +461,19 @@ def main() -> int:
     }
     save_state(state)
 
-    # Generate and print email body
-    email_body = generate_email(digest, last_run, now)
-    sys.stdout.write(email_body)
+    # Generate email and send it
+    subject, text_body, html_body = generate_email(digest, last_run, now)
+
+    to_address = EMAIL_RECIPIENT
+    
+
+    send_email(
+        to_address=to_address,
+        subject=subject,
+        html_body=html_body,
+        text_body=text_body,
+    )
+
     return 0
 
 
